@@ -1,5 +1,5 @@
 // SigmaDistFS - Distributed Filesystem Support for SigmaOS
-// Inspired by Ceph, GlusterFS, and MooseFS
+// SigmaOS-native component
 // Provides distributed storage across multiple nodes with replication and erasure coding
 
 
