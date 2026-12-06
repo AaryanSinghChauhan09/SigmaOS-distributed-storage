@@ -2,7 +2,6 @@
 // SigmaOS-native component
 // Provides distributed storage across multiple nodes with replication and erasure coding
 
-
 extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
