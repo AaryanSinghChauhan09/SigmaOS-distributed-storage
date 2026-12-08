@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn test_global_instance() {
-        let _guard = GLOBAL_TEST_LOCK.lock().unwrap();
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init_sigmadistfs("sigma-cluster", DistFSType::GlusterLike);
 
         let node = make_node("g1", "gluster1", "192.168.1.10");
