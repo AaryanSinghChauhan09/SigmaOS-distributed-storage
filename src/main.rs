@@ -1,164 +1,81 @@
-//! SigmaOS-distributed-storage — CLI over the persistent storage store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-netfs — network filesystem inventory CLI.
 //!
-//! Commands:
-//!   storage add <id> <name> [kind] [detail]
-//!   storage list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_DISTRIBUTED_STORAGE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/distributed-storage.db`.
+//! Usage:
+//!   sigmaos-netfs list           # live /proc/mounts network mounts
+//!   sigmaos-netfs audit          # list + health findings (+ ping check)
+//!   sigmaos-netfs findmnt        # via findmnt backend
+//!   sigmaos-netfs parse <file>   # parse a mounts-format file
 
-use std::path::PathBuf;
+use distributed_storage as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use distributed_storage::{DistributedStorage, Event, Storage};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-distributed-storage: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-distributed-storage [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 storage add <id> <name> [kind] [detail]\n\
-         \x20 storage list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_DISTRIBUTED_STORAGE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/distributed-storage.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/distributed-storage.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("distributed-storage.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
+fn print_mounts(ms: &[lib::NetMount]) {
+    for m in ms {
+        let hard = match m.hard {
+            Some(true) => "hard",
+            Some(false) => "SOFT",
+            None => "-",
+        };
+        println!(
+            "{:<10} {:<30} {:<25} {} {}",
+            m.fstype.label(),
+            m.mount_point,
+            m.device,
+            hard,
+            if m.stale { "[STALE]" } else { "" }
+        );
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    println!("# {} network mount(s)", ms.len());
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match DistributedStorage::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("list");
     match cmd {
-        "storage" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_storage(Storage {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "list" | "audit" | "check" => {
+            let mut ms = lib::live_mounts();
+            if cmd != "list" {
+                lib::mark_stale(&mut ms);
+            }
+            print_mounts(&ms);
+            if cmd != "list" {
+                let findings = lib::audit(&ms);
+                if findings.is_empty() {
+                    println!("# audit: no findings");
+                } else {
+                    for f in &findings {
+                        println!("FINDING {f}");
+                    }
+                    return ExitCode::FAILURE;
                 }
             }
-            Some("list") => {
-                for it in store.storages() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("storages: {}", store.storage_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "findmnt" => {
+            let ms = lib::findmnt_mounts();
+            print_mounts(&ms);
+            ExitCode::SUCCESS
+        }
+        "parse" => {
+            if args.len() < 3 {
+                return ExitCode::from(2);
+            }
+            match std::fs::read_to_string(&args[2]) {
+                Ok(t) => {
+                    let ms = lib::parse_mounts(&t);
+                    print_mounts(&ms);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", args[2]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: sigmaos-netfs <list|audit|check|findmnt|parse FILE>");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }

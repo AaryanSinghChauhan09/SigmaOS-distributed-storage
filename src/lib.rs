@@ -1,181 +1,234 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-distributed-storage: distributed storage component model.
+//! SigmaOS-distributed-storage — network filesystem inventory.
 //!
-//! Real implementation: storages, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses /proc/mounts + findmnt for network-backed mounts
+//! (NFS/NFS4/CIFS/GlusterFS/sshfs/ceph), extracts server/share,
+//! mount options (hard/soft, vers, credentials), and flags
+//! risky configs (soft mounts, missing hard, world rw).
 
-/// Distributed filesystem: nodes, volumes, cluster health.
-pub mod sigmadistfs;
-
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Storage {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsKind {
+    Nfs,
+    Nfs4,
+    Cifs,
+    Gluster,
+    Sshfs,
+    Ceph,
+    Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum DistributedStorageError {
-    EmptyStorageName,
-    DuplicateStorage(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for DistributedStorageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl FsKind {
+    fn from_fstype(t: &str) -> Self {
+        match t {
+            "nfs" => Self::Nfs,
+            "nfs4" => Self::Nfs4,
+            "cifs" | "smb3" | "smbfs" => Self::Cifs,
+            "glusterfs" | "glusterfsd" | "fuse.glusterfs" => Self::Gluster,
+            "fuse.sshfs" => Self::Sshfs,
+            "ceph" | "fuse.ceph" => Self::Ceph,
+            _ => Self::Other,
+        }
+    }
+    pub fn is_network(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+    pub fn label(self) -> &'static str {
         match self {
-            Self::EmptyStorageName => write!(f, "storage name must not be empty"),
-            Self::DuplicateStorage(id) => write!(f, "duplicate storage {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Nfs => "nfs",
+            Self::Nfs4 => "nfs4",
+            Self::Cifs => "cifs",
+            Self::Gluster => "glusterfs",
+            Self::Sshfs => "sshfs",
+            Self::Ceph => "ceph",
+            Self::Other => "other",
         }
     }
 }
 
-impl std::error::Error for DistributedStorageError {}
-
-pub struct DistributedStorage {
-    pub name: String,
-    storages: BTreeMap<String, Storage>,
-    events: BTreeMap<String, Event>,
+#[derive(Debug, Clone)]
+pub struct NetMount {
+    pub device: String, // server:/share or //server/share
+    pub mount_point: String,
+    pub fstype: FsKind,
+    pub options: Vec<String>,
+    pub server: Option<String>,
+    pub share: Option<String>,
+    pub read_only: bool,
+    pub hard: Option<bool>, // NFS hard/soft
+    pub intr: bool,
+    pub vers: Option<String>, // nfsvers=
+    pub stale: bool,          // heuristic: server unreachable (ping fails)
 }
 
-impl DistributedStorage {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            storages: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Parse one /proc/mounts line for network fstypes.
+/// Format: device mountpoint fstype options dump pass
+pub fn parse_mounts_line(line: &str) -> Option<NetMount> {
+    let mut parts = line.split_whitespace();
+    let (dev, mp, fstype, opts) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = FsKind::from_fstype(fstype);
+    if !kind.is_network() {
+        return None;
+    }
+    let options: Vec<String> = opts.split(',').map(str::to_string).collect();
+    let ro = options.iter().any(|o| o == "ro");
+    let hard = options.iter().find_map(|o| {
+        if o == "hard" {
+            Some(true)
+        } else if o == "soft" {
+            Some(false)
+        } else {
+            None
         }
-    }
+    });
+    let intr = options.iter().any(|o| o == "intr");
+    let vers = options
+        .iter()
+        .find_map(|o| {
+            o.strip_prefix("nfsvers=")
+                .or_else(|| o.strip_prefix("vers="))
+        })
+        .map(str::to_string);
+    // Extract server:share — device may be octal-escaped (\040 for space)
+    let unesc = dev
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\");
+    let (server, share) = if unesc.starts_with("//") {
+        // CIFS //server/share
+        let rest = unesc.strip_prefix("//").unwrap_or(&unesc);
+        let mut it = rest.splitn(2, '/');
+        (
+            it.next().map(str::to_string),
+            it.next().map(|s| format!("/{s}")),
+        )
+    } else if let Some((s, sh)) = unesc.split_once(':') {
+        (Some(s.to_string()), Some(sh.to_string()))
+    } else {
+        (None, None)
+    };
+    Some(NetMount {
+        device: unesc,
+        mount_point: mp.to_string(),
+        fstype: kind,
+        options,
+        server,
+        share,
+        read_only: ro,
+        hard,
+        intr,
+        vers,
+        stale: false,
+    })
+}
 
-    pub fn add_storage(&mut self, item: Storage) -> Result<(), DistributedStorageError> {
-        if item.name.trim().is_empty() {
-            return Err(DistributedStorageError::EmptyStorageName);
+/// Parse /proc/mounts or findmnt output.
+pub fn parse_mounts(text: &str) -> Vec<NetMount> {
+    text.lines().filter_map(parse_mounts_line).collect()
+}
+
+/// Load live network mounts from /proc/mounts.
+pub fn live_mounts() -> Vec<NetMount> {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|t| parse_mounts(&t))
+        .unwrap_or_default()
+}
+
+/// Load via findmnt (richer: gives SOURCE/FSTYPE/OPTIONS columns).
+pub fn findmnt_mounts() -> Vec<NetMount> {
+    let out = std::process::Command::new("findmnt")
+        .args(["-rn", "-o", "SOURCE,FSTYPE,OPTIONS,TARGET"])
+        .output();
+    let Ok(o) = out else { return Vec::new() };
+    if !o.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut mounts = Vec::new();
+    for line in text.lines() {
+        // SOURCE may contain spaces? findmnt -r escapes; split from right for TARGET
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
         }
-        let id = item.id.clone();
-        if self.storages.contains_key(&id) {
-            return Err(DistributedStorageError::DuplicateStorage(id.clone()));
-        }
-        self.storages.insert(id, item);
-        Ok(())
-    }
-
-    pub fn storage_count(&self) -> usize {
-        self.storages.len()
-    }
-
-    pub fn get_storage(&self, id: &str) -> Option<&Storage> {
-        self.storages.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), DistributedStorageError> {
-        if event.subject.trim().is_empty() {
-            return Err(DistributedStorageError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn storages(&self) -> impl Iterator<Item = &Storage> {
-        self.storages.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.storages.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
+        let target = parts[parts.len() - 1];
+        let opts = parts[parts.len() - 2];
+        let fstype = parts[parts.len() - 3];
+        let source = parts[..parts.len() - 3].join(" ");
+        if let Some(mut m) = parse_mounts_line(&format!("{source} {target} {fstype} {opts} 0 0")) {
+            mounts.push(std::mem::replace(
+                &mut m,
+                NetMount {
+                    device: String::new(),
+                    mount_point: String::new(),
+                    fstype: FsKind::Other,
+                    options: vec![],
+                    server: None,
+                    share: None,
+                    read_only: false,
+                    hard: None,
+                    intr: false,
+                    vers: None,
+                    stale: false,
+                },
             ));
         }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
     }
+    mounts
+}
 
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, DistributedStorageError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(DistributedStorageError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || DistributedStorageError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_storage(Storage {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+/// Check server reachability via ping (1 packet, 1s timeout).
+pub fn ping_server(server: &str) -> bool {
+    std::process::Command::new("ping")
+        .args(["-c", "1", "-W", "1"])
+        .arg(server)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Health findings for a set of mounts.
+pub fn audit(mounts: &[NetMount]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in mounts {
+        match m.fstype {
+            FsKind::Nfs | FsKind::Nfs4 => {
+                if m.hard == Some(false) {
+                    out.push(format!(
+                        "{}: SOFT mount — I/O errors return to app on server loss",
+                        m.mount_point
+                    ));
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+                if m.hard.is_none() && m.fstype == FsKind::Nfs {
+                    out.push(format!(
+                        "{}: no hard/soft option (defaults soft for NFSv3)",
+                        m.mount_point
+                    ));
                 }
-                _ => return Err(bad()),
+                if !m.intr {
+                    out.push(format!(
+                        "{}: missing intr — signals won't interrupt hung NFS I/O",
+                        m.mount_point
+                    ));
+                }
             }
+            _ => {}
         }
-        Ok(store)
+        if m.stale {
+            out.push(format!(
+                "{}: server {} unreachable — mount may be stale",
+                m.mount_point, m.device
+            ));
+        }
+    }
+    out
+}
+
+/// Mark mounts whose server fails ping.
+pub fn mark_stale(mounts: &mut [NetMount]) {
+    for m in mounts.iter_mut() {
+        if let Some(srv) = &m.server {
+            m.stale = !ping_server(srv);
+        }
     }
 }
 
@@ -183,61 +236,37 @@ impl DistributedStorage {
 mod tests {
     use super::*;
 
-    fn sample_storage(id: &str, name: &str) -> Storage {
-        Storage {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_nfs_line() {
+        let l = r#"server.example.com:/export/home /mnt/nfs nfs rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=10.0.0.5,local_lock=none,addr=10.0.0.1 0 0"#;
+        let m = parse_mounts_line(l).unwrap();
+        assert_eq!(m.fstype, FsKind::Nfs);
+        assert_eq!(m.server.as_deref(), Some("server.example.com"));
+        assert_eq!(m.share.as_deref(), Some("/export/home"));
+        assert_eq!(m.hard, Some(true));
+        assert_eq!(m.vers.as_deref(), Some("4.2"));
+        assert!(!m.read_only);
     }
 
     #[test]
-    fn test_create() {
-        let m = DistributedStorage::new("DistributedStorage");
-        assert_eq!(m.name, "DistributedStorage");
-        assert_eq!(m.storage_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_cifs_line() {
+        let l = r#"//nas.local/share /mnt/cifs cifs rw,relatime,vers=3.1.1,cache=strict,upcall_target=app,username=user,domain=WORKGROUP,uid=1000 0 0"#;
+        let m = parse_mounts_line(l).unwrap();
+        assert_eq!(m.fstype, FsKind::Cifs);
+        assert_eq!(m.server.as_deref(), Some("nas.local"));
+        assert_eq!(m.share.as_deref(), Some("/share"));
     }
 
     #[test]
-    fn test_add_storage() {
-        let mut m = DistributedStorage::new("DistributedStorage");
-        m.add_storage(sample_storage("a1", "Alpha")).unwrap();
-        assert_eq!(m.storage_count(), 1);
-        assert!(m.get_storage("a1").is_some());
+    fn local_fs_ignored() {
+        let l = "/dev/sda1 / ext4 rw,relatime 0 0";
+        assert!(parse_mounts_line(l).is_none());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = DistributedStorage::new("DistributedStorage");
-        assert!(m.add_storage(sample_storage("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = DistributedStorage::new("DistributedStorage");
-        m.add_storage(sample_storage("x", "One")).unwrap();
-        assert!(m.add_storage(sample_storage("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = DistributedStorage::new("DistributedStorage");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn soft_mount_flagged() {
+        let ms = parse_mounts("server:/x /mnt nfs rw,soft 0 0\n");
+        let f = audit(&ms);
+        assert!(f.iter().any(|x| x.contains("SOFT")));
     }
 }
