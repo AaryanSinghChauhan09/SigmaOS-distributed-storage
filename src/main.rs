@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! sigmaos-netfs — network filesystem inventory CLI.
 //!

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-distributed-storage — network filesystem inventory.
 //!
 //! Parses /proc/mounts + findmnt for network-backed mounts
