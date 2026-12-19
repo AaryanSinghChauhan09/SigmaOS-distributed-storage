@@ -1,6 +1,6 @@
 ---
 name: sigmaos-distributed-storage-maintenance
-description: Maintain SigmaOS-distributed-storage (system): Distributed Storage
+description: "Maintain SigmaOS-distributed-storage (system): Distributed Storage"
 ---
 
 # SigmaOS-distributed-storage Maintenance & Parity Skill
