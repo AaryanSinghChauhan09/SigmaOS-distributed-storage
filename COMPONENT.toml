@@ -7,7 +7,7 @@ description = "Distributed Storage"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-distributed-storage"]
 depends_on = []
 
 [maturity]
