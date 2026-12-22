@@ -4,7 +4,7 @@ Distributed Storage
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-distributed-storage`
 - **Maturity:** Implemented
 - **Language:** rust
 
