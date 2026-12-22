@@ -1,10 +1,10 @@
 # SigmaOS-distributed-storage
 
-Distributed Storage
+Network filesystem inventory.
 
 ## Overview
 
-`SigmaOS-distributed-storage` — Distributed Storage. It follows the fleet-wide
+`SigmaOS-distributed-storage` — Network filesystem inventory.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

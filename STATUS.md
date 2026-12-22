@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** Distributed Storage
+- **Description:** Network filesystem inventory.
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-distributed-storage` · Version `0.1.0` · Kind `cloud` · Category `Cloud`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

@@ -3,7 +3,7 @@ name = "SigmaOS-distributed-storage"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Distributed Storage"
+description = "Network filesystem inventory."
 upstream = []
 
 [contract]

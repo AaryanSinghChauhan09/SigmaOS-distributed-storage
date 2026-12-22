@@ -1,6 +1,6 @@
 # SigmaOS-distributed-storage Component Wiki
 
-Distributed Storage
+Network filesystem inventory.
 
 ## Component contract
 
